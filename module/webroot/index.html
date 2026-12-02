@@ -1143,7 +1143,7 @@ function setFuncSum(id, text, state) {
 }
 async function loadFuncSums() {
   const r = await exec(
-    'sh "' + MODDIR + '/cpulimit.sh" status 2>/dev/null | grep -E "^(状态|配置|UNSUPPORTED|LAYER_ON|PLATFORM|CAPPED|CAP_INFO|前台游戏|SKIN_TEMP|ZONE_T)"; echo "===CUT==="; ' +
+    'sh "' + MODDIR + '/cpulimit.sh" status quick 2>/dev/null | grep -E "^(状态|配置|UNSUPPORTED|LAYER_ON|PLATFORM|CAPPED|CAP_INFO|前台游戏|SKIN_TEMP|ZONE_T)"; echo "===CUT==="; ' +
     'sh "' + MODDIR + '/mem.sh" overview 2>/dev/null; echo "===CUT==="; ' +
     'sh "' + MODDIR + '/gamerec.sh" status 2>/dev/null');
   const [c, m, g] = (r.stdout || "").split("===CUT===");
@@ -1178,7 +1178,7 @@ async function loadFuncSums() {
   else if (gk.CUR) setFuncSum("grec", "记录中…", "on");
   else setFuncSum("grec", (gk.COUNT || 0) + " 局", gk.RUNNING === "1" ? "on" : "warn");
 }
-let funcLoaded = { cpul:false, mem:false, grec:false };
+let funcLoaded = { mem:false, grec:false };
 
 function renderFuncGrid() {
   const host = document.getElementById("funcGrid");
@@ -1210,7 +1210,8 @@ async function openFnPanel(id) {
   wrap.appendChild(panel);     // 直接搬元素本身（原子操作）
   curPanelEl = panel;
   // 覆盖「先闪默认值、几秒后才读配置」：数据到位前整块遮住 + 禁交互
-  panel.classList.add("fn-loading");
+  //（温控面板已有数据时不再遮：上次的状态直接可见，后台刷新即可）
+  if (!(id === "cpul" && cpulLoaded)) panel.classList.add("fn-loading");
   document.getElementById("sheetAll").style.display = "none";
   document.getElementById("sheetSum").textContent = "";
   document.getElementById("sheetTitle").textContent = f.title;
@@ -1219,7 +1220,12 @@ async function openFnPanel(id) {
   // 关键：先让 sheet 画出来，再做会阻塞主线程的 ksu.exec（否则首次点击看起来"无反应"）
   await paint();
   const clr = () => panel.classList.remove("fn-loading");
-  if (id === "cpul") { funcLoaded.cpul = true; loadCpul().catch(clr); }
+  // 温控：首次打开先只读配置（快），控件马上可操作；状态区随后在后台补上。
+  // 之后再打开直接显示上次的状态并后台刷新，不再整块变灰等 status（要采样，约 2 秒）。
+  if (id === "cpul") {
+    if (cpulLoaded) { clr(); loadCpul().catch(() => {}); }
+    else loadCpul({ confOnly: true }).catch(() => {}).then(() => { clr(); return loadCpul(); }).catch(() => {});
+  }
   if (id === "mem" && !funcLoaded.mem) { funcLoaded.mem = true; loadMemDetail().catch(clr); }
   else if (id === "mem") { clr(); }
   // 游戏记录每次打开都重读（可能刚玩完一局）
@@ -1321,7 +1327,7 @@ async function openAppPicker() {
     const mode = cpulMode === "global" ? "apps" : cpulMode;
     cpulMode = mode;
     cpulSyncModeTab();
-    try { await cpulWriteConf(mode); }
+    try { await cpulWriteConf(mode, { reopen: true }); }
     catch (e) { endLoad(false, "失败：" + (e && e.message ? e.message : e)); }
   });
 }
@@ -2027,7 +2033,7 @@ function cpulSyncHeat() {
 let cpulZone = "auto";
 let cpulAppliedZone = "auto";
 // CPU 结温档阈值：与 TEMP 各管一档，必须分开存，否则从 CPU 结温机型切到机身机型时数值会串档
-let cpulCpuTemp = 80000, cpulOrigCpuTemp = 80000, cpulAppliedCpuTemp = 80000;
+let cpulOrigCpuTemp = 80000, cpulAppliedCpuTemp = 80000;
 // 当前保护温区属于哪一档（cpu / skin），由 cpulimit.sh status 的 ZONE_T= 更新。
 // 「按游戏设温度阈值」用它决定基准是 TEMP 还是 TEMP_CPU。
 let cpulProtZone = "skin";
@@ -2058,61 +2064,111 @@ function cpulSyncZoneTab() {
     cpulZone === "skin-msm-therm" ? "指定机身" : "自动";
 }
 
-async function loadCpul() {
-  const r = await exec(
-    'cat "' + MODDIR + '/cpulimit.conf" 2>/dev/null; echo "===CUT==="; ' +
-    'sh "' + MODDIR + '/cpulimit.sh" status 2>/dev/null; echo "===APPS==="; ' +
-    'cat "' + MODDIR + '/cpulimit.apps" 2>/dev/null'
-  );
-  const [conf, rest] = (r.stdout || "").split("===CUT===");
-  const [st, appsRaw] = (rest || "").split("===APPS===");
+// 配置文本 → 键值（去掉注释行和行内注释）
+function cpulParseConf(text) {
   const cfg = {};
-  for (const raw of (conf || "").split("\n")) {
+  for (const raw of (text || "").split("\n")) {
     const line = raw.split("#")[0];
     const i = line.indexOf("=");
     if (i > 0) cfg[line.slice(0, i).trim()] = line.slice(i + 1).trim();
   }
-  cpulConf = cfg; cpulLoaded = true; cpulStatusRaw = st || "";
-  const currentSig = (cpulStatusRaw.match(/^CONF_SIG=(.*)$/m) || [])[1] || "";
-  const appliedSig = (cpulStatusRaw.match(/^APPLIED_CONF_SIG=(.*)$/m) || [])[1] || "";
-  cpulApplyPending = cfg.ENABLE === "1" && (!/状态：运行中/.test(cpulStatusRaw) || !currentSig || currentSig !== appliedSig);
-  cpulSmartEnable = cfg.SMART_ENABLE === "1" ? 1 : 0;
-  cpulDailyProfile = cfg.DAILY_PROFILE === "off" ? "off" : "auto";
-  cpulAffinityEnable = cfg.AFFINITY_ENABLE === "1" ? 1 : 0;
-  // 游戏热预算：非法值一律回落安全默认（与脚本 load_conf 同一套规则）
-  cpulSweet = cfg.GAME_CPU_SWEET === "hw" ? 1 : 0;
-  cpulGuard = cfg.GPU_GUARD === "1" ? 1 : 0;
-  const gt = parseInt(cfg.GPU_GUARD_TEMP || "60000", 10);
-  cpulGuardTemp = (gt >= 50000 && gt <= 65000) ? gt : 60000;
-  cpulDispGuard = cfg.DISP_GUARD === "1" ? 1 : 0;
-  const dt = parseInt(cfg.DISP_GUARD_TEMP || "51500", 10);
-  cpulDispGuardTemp = (dt >= 48000 && dt <= 58000) ? dt : 51500;
-  cpulGpuAction = (cfg.GPU_GUARD_ACTION === "neutral") ? "neutral" : "sweet";
-  cpulCap = (cfg.GAME_GPU_CAP === "615000000" || cfg.GAME_GPU_CAP === "680000000")
-    ? cfg.GAME_GPU_CAP : "off";
-  cpulSyncSmart();
-  cpulMode = (cfg.MODE === "game" || cfg.MODE === "apps") ? cfg.MODE : "global";
+  return cfg;
+}
+
+// 可编辑状态的签名。自动刷新发出请求前记一份，结果回来时若变了，说明用户在刷新
+// 在途期间改过（status 要采样，约 2 秒）→ 保留用户改动，只更新状态区和「已生效」基线。
+function cpulEditSig() {
+  return [cpulTempVal, cpulTempCpuVal, cpulMode, cpulZone, cpulApps.join(","),
+    cpulSmartEnable, cpulDailyProfile, cpulAffinityEnable,
+    cpulSweet, cpulGuard, cpulGuardTemp, cpulDispGuard, cpulDispGuardTemp, cpulGpuAction, cpulCap].join("|");
+}
+
+let cpulStatusLoaded = false;   // 状态区是否已有真实数据（首次打开时先显示「读取中…」）
+// 把设备读回的配置/状态套到界面上。
+//   st = null：只有配置（打开面板时先读配置让控件可操作），状态区不动
+//   keepEdits：用户有未保存改动 → 不覆盖可编辑状态，只更新基线和状态区
+function cpulApplyData(cfg, st, appsRaw, keepEdits) {
+  cpulConf = cfg; cpulLoaded = true;
+  if (st !== null) {
+    cpulStatusRaw = st; cpulStatusLoaded = true;
+    const currentSig = (st.match(/^CONF_SIG=(.*)$/m) || [])[1] || "";
+    const appliedSig = (st.match(/^APPLIED_CONF_SIG=(.*)$/m) || [])[1] || "";
+    cpulApplyPending = cfg.ENABLE === "1" && (!/状态：运行中/.test(st) || !currentSig || currentSig !== appliedSig);
+  }
+  if (!keepEdits) {
+    cpulSmartEnable = cfg.SMART_ENABLE === "1" ? 1 : 0;
+    cpulDailyProfile = cfg.DAILY_PROFILE === "off" ? "off" : "auto";
+    cpulAffinityEnable = cfg.AFFINITY_ENABLE === "1" ? 1 : 0;
+    // 游戏热预算：非法值一律回落安全默认（与脚本 load_conf 同一套规则）
+    cpulSweet = cfg.GAME_CPU_SWEET === "hw" ? 1 : 0;
+    cpulGuard = cfg.GPU_GUARD === "1" ? 1 : 0;
+    const gt = parseInt(cfg.GPU_GUARD_TEMP || "60000", 10);
+    cpulGuardTemp = (gt >= 50000 && gt <= 65000) ? gt : 60000;
+    cpulDispGuard = cfg.DISP_GUARD === "1" ? 1 : 0;
+    const dt = parseInt(cfg.DISP_GUARD_TEMP || "51500", 10);
+    cpulDispGuardTemp = (dt >= 48000 && dt <= 58000) ? dt : 51500;
+    cpulGpuAction = (cfg.GPU_GUARD_ACTION === "neutral") ? "neutral" : "sweet";
+    cpulCap = (cfg.GAME_GPU_CAP === "615000000" || cfg.GAME_GPU_CAP === "680000000")
+      ? cfg.GAME_GPU_CAP : "off";
+    cpulMode = (cfg.MODE === "game" || cfg.MODE === "apps") ? cfg.MODE : "global";
+  }
   // 「指定应用」以设备上的 cpulimit.apps 为准（仅游戏模式下它也生效），同步回
   // localStorage，避免换浏览器/清缓存后界面和设备实际生效的不一致。
   if (appsRaw !== undefined) {
     const devApps = (appsRaw || "").split("\n").map(s => s.trim()).filter(Boolean);
-    cpulApps = devApps.slice();
     cpulAppliedApps = devApps.slice();
-    try { localStorage.setItem("cpul.apps", JSON.stringify(cpulApps)); } catch (e) {}
+    if (!keepEdits) {
+      cpulApps = devApps.slice();
+      try { localStorage.setItem("cpul.apps", JSON.stringify(cpulApps)); } catch (e) {}
+    }
   }
   // 只有明确写了 skin-msm-therm 才算「指定机身」；shell_front 是旧配置里的无效选项，迁到自动
-  cpulZone = cfg.ZONE === "skin-msm-therm" ? "skin-msm-therm" : "auto";
-  cpulAppliedZone = cpulZone;
+  cpulAppliedZone = cfg.ZONE === "skin-msm-therm" ? "skin-msm-therm" : "auto";
   const temp = parseInt(cfg.TEMP || "55000", 10);
-  cpulOrigTemp = temp; cpulApplied = temp; cpulTempVal = temp;
-  document.getElementById("cpulTemp").value = temp;
-  document.getElementById("cpulTempVal").textContent = (temp / 1000).toFixed(1) + "°C";
-  cpulCpuTemp = parseInt(cfg.TEMP_CPU || "80000", 10);
-  cpulOrigCpuTemp = cpulCpuTemp; cpulAppliedCpuTemp = cpulCpuTemp; cpulTempCpuVal = cpulCpuTemp;
-  document.getElementById("cpulTempCpu").value = cpulCpuTemp;
-  document.getElementById("cpulTempCpuVal").textContent = (cpulCpuTemp / 1000).toFixed(1) + "°C";
-  cpulSyncPreset(); cpulSyncZoneTab(); cpulSyncModeTab();
-  renderCpul(st || "");
+  cpulOrigTemp = temp; cpulApplied = temp;
+  const cpuTemp = parseInt(cfg.TEMP_CPU || "80000", 10);
+  cpulOrigCpuTemp = cpuTemp; cpulAppliedCpuTemp = cpuTemp;
+  if (!keepEdits) {
+    cpulZone = cpulAppliedZone;
+    cpulTempVal = temp; cpulTempCpuVal = cpuTemp;
+    document.getElementById("cpulTemp").value = temp;
+    document.getElementById("cpulTempVal").textContent = (temp / 1000).toFixed(1) + "°C";
+    document.getElementById("cpulTempCpu").value = cpuTemp;
+    document.getElementById("cpulTempCpuVal").textContent = (cpuTemp / 1000).toFixed(1) + "°C";
+  }
+  // 热预算区要在这里直接同步：cpulSyncSmart 自己有脏检查，状态没变时会直接返回、
+  // 不往下调 cpulSyncHeat，开关文字会停在旧值（界面显示「开」、实际状态已是「关」）。
+  cpulSyncSmart(); cpulSyncHeat(); cpulSyncPreset(); cpulSyncZoneTab(); cpulSyncModeTab();
+  if (st !== null) renderCpul(st);
+  else if (!cpulStatusLoaded) {
+    document.getElementById("cpulState").textContent = "读取中…";
+    document.getElementById("cpulTempRead").textContent = "—";
+  }
+  updateCpulBtn();
+}
+
+// 读设备。默认读「配置 + 状态 + 应用列表」；{ confOnly: true } 只读配置和应用列表
+//（status 要采样 10 次、约 2 秒；打开面板时先用它让控件可操作，状态随后补上）。
+async function loadCpul(opts) {
+  const confOnly = !!(opts && opts.confOnly);
+  const sig0 = cpulEditSig();
+  const r = await exec(confOnly
+    ? 'cat "' + MODDIR + '/cpulimit.conf" 2>/dev/null; echo "===APPS==="; ' +
+      'cat "' + MODDIR + '/cpulimit.apps" 2>/dev/null'
+    : 'cat "' + MODDIR + '/cpulimit.conf" 2>/dev/null; echo "===CUT==="; ' +
+      'sh "' + MODDIR + '/cpulimit.sh" status quick 2>/dev/null; echo "===APPS==="; ' +
+      'cat "' + MODDIR + '/cpulimit.apps" 2>/dev/null');
+  const out = r.stdout || "";
+  let cfg, st = null, appsRaw;
+  if (confOnly) {
+    const [conf, apps] = out.split("===APPS===");
+    cfg = cpulParseConf(conf); appsRaw = apps;
+  } else {
+    const [conf, rest] = out.split("===CUT===");
+    const [status, apps] = (rest || "").split("===APPS===");
+    cfg = cpulParseConf(conf); st = status || ""; appsRaw = apps;
+  }
+  cpulApplyData(cfg, st, appsRaw, cpulEditSig() !== sig0);
   const p = document.getElementById("cpulPanel"); if (p) p.classList.remove("fn-loading");
 }
 
@@ -2340,8 +2396,10 @@ function cpulSerializeConf(mode) {
 }
 
 // 写入配置并应用（mode 可选；默认用当前 cpulMode）。供「保存并开启」和「保存选择」复用。
-async function cpulWriteConf(mode) {
+// opts.reopen：保存后回到温控面板（从应用选择器里保存时用）。
+async function cpulWriteConf(mode, opts) {
   mode = mode || cpulMode;
+  opts = opts || {};
   const v = parseInt(document.getElementById("cpulTemp").value, 10);
   const vc = parseInt(document.getElementById("cpulTempCpu").value, 10);
   showLoad("正在应用 CPU 上限配置…");
@@ -2364,22 +2422,34 @@ async function cpulWriteConf(mode) {
   cpulOrigCpuTemp = Math.min(cpulOrigCpuTemp, vc);
   cpulApplied = v; cpulAppliedZone = cpulZone; cpulAppliedApps = cpulApps.slice();
   cpulAppliedCpuTemp = vc;
-  // 等守护发布同一配置代次；超时只能报告“已保存、待应用”，不能冒充已生效。
-  for (let i = 0; i < 14; i++) {
-    await loadCpul().catch(() => {});
-    if (!cpulApplyPending) break;
-    await new Promise(resolve => setTimeout(resolve, 500));
+  // 写入成功：界面基线先按刚写进去的配置算，按钮立刻回到「已生效」，不等状态刷新。
+  cpulConf = cpulParseConf(conf);
+  // 等守护发布同一配置代次。apply 会立即唤醒守护，所以用轻量查询（applied，约 0.2 秒）
+  // 轮询；原来拿完整 status（本机 5 秒一次）轮询，点一次保存要等 10 秒以上。
+  // 超时只能报告“已保存、待应用”，不能冒充已生效。
+  let applied = false, lastErr = "";
+  for (let i = 0; i < 40; i++) {
+    const a = await exec('sh "' + MODDIR + '/cpulimit.sh" applied 2>/dev/null').catch(() => null);
+    const o = a ? (a.stdout || "") : "";
+    const sig = (o.match(/^CONF_SIG=(.*)$/m) || [])[1] || "";
+    const asig = (o.match(/^APPLIED_CONF_SIG=(.*)$/m) || [])[1] || "";
+    lastErr = (o.match(/^LAST_ERROR=(.*)$/m) || [])[1] || "";
+    if (/^RUNNING=1$/m.test(o) && sig && sig === asig) { applied = true; break; }
+    await new Promise(resolve => setTimeout(resolve, 250));
   }
+  cpulApplyPending = !applied;
+  updateCpulBtn();
   const modeName = mode === "game"
     ? ("仅游戏" + (cpulApps.length ? "（含 " + cpulApps.length + " 个兜底应用）" : ""))
     : (mode === "apps" ? ("指定应用 " + cpulApps.length + " 个") : "全局");
-  const err = (cpulStatusRaw.match(/^LAST_ERROR=(.+)$/m) || [])[1] || "";
-  const pending = cpulApplyPending;
+  const err = lastErr;
+  const pending = !applied;
   endLoad(!err && !pending, err ? ("配置已保存，但节点未完全生效：" + err) :
     (pending ? "已保存，等待守护应用" :
       ("已应用（" + (v/1000).toFixed(1) + " / " + (vc/1000).toFixed(1) + "°C · " + modeName + "）")));
   toast(err ? "配置已保存，实际状态请查看面板" : (pending ? "已保存，待应用" : "配置已应用"));
-  if (mode === "apps" || mode === "game") openFnPanel("cpul");
+  // 状态区随后在后台刷新，面板保持可操作（不再整块变灰重读）。
+  if (opts.reopen) openFnPanel("cpul"); else loadCpul().catch(() => {});
 }
 
 async function cpulApplyConf() {
@@ -2929,16 +2999,20 @@ async function cleanRestore() {
   document.getElementById("cpulApply").addEventListener("click", cpulApplyConf);
   document.getElementById("cpulStop").addEventListener("click", cpulStop);
   document.getElementById("cpulRefresh").addEventListener("click", () => { loadCpul().catch(() => {}); });
-  // 温控状态每 5 秒自动刷新；只在面板可见且无未保存修改时执行，避免覆盖用户输入和并发 exec。
-  let cpulAutoBusy = false;
-  setInterval(async () => {
+  // 状态自动刷新：上一次完成后再等 5 秒才发起下一次。status 要采样（约 2 秒），
+  // 用固定 5 秒的 setInterval 会变成背靠背地跑。只在面板可见、无未保存修改、没有命令
+  // 在跑、用户最近没在操作时执行；刷新在途期间的用户改动由 loadCpul 保留。
+  let cpulAutoBusy = false, cpulLastTouch = 0;
+  document.getElementById("cpulPanel").addEventListener("pointerdown", () => { cpulLastTouch = Date.now(); }, true);
+  (function cpulAutoRefresh() {
+    setTimeout(cpulAutoRefresh, 5000);
     const sheet = document.getElementById("sheet");
     if (fnCurrent !== "cpul" || !curPanelEl || curPanelEl.id !== "cpulPanel"
       || !sheet.classList.contains("show") || ovBusy || cpulApplyPending
-      || cpulAutoBusy || cpulHasUnsavedChanges()) return;
+      || cpulAutoBusy || cpulHasUnsavedChanges() || Date.now() - cpulLastTouch < 1500) return;
     cpulAutoBusy = true;
-    try { await loadCpul(); } catch (e) {} finally { cpulAutoBusy = false; }
-  }, 5000);
+    loadCpul().catch(() => {}).then(() => { cpulAutoBusy = false; });
+  })();
 
   // 游戏记录
   document.getElementById("grecRefresh").addEventListener("click", () => { loadGameRec().catch(() => {}); });

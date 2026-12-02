@@ -4,8 +4,9 @@
 # 用法：
 #   cpulimit.sh start     按配置启动（幂等，已在跑则先停）
 #   cpulimit.sh stop      停止并还原出厂上限
-#   cpulimit.sh status    打印配置、当前三簇频率与温度
-#   cpulimit.sh apply     运行中热重载（按新配置重设，不重启守护）
+#   cpulimit.sh status [quick]  打印配置、当前三簇频率与温度（quick 省掉 ZONE_PICK，WebUI 用）
+#   cpulimit.sh apply     运行中热重载（按新配置重设，不重启守护；会立即唤醒守护）
+#   cpulimit.sh applied   只回答守护是否已应用当前配置（WebUI 保存后轮询用）
 #   cpulimit.sh daemon    守护循环（内部用）
 #   cpulimit.sh ensure    健康检查补启（供 service.sh 的看护循环调用）
 #   cpulimit.sh observe [包名]  只读枚举游戏 TID（不写 affinity）
@@ -841,37 +842,43 @@ is_unlocked() {
 #   单次快照有大约 1/10 的概率正好抓到它放开的瞬间，从而误报"没被压"
 #   （实测连测 4 次里出现过 1 次 CAPPED=0，而上限一直是 1459200）。
 #   取样本里的最小值才是稳定的结论。结果放 CAP_KEYS / CAP_MIN（"0 1459200" 这种行）。
-# 不进守护循环，所以这里的 fork 可以接受。
+# 不进守护循环，所以这里的 sleep 可以接受；但 WebUI 每次刷新都要跑一遍本函数，
+# 所以取值全程用内建 read、最值记在 _CAPMIN_<policy> 里。原来每簇每轮都 sed/grep 一次，
+# 10 轮要 exec 约 90 次（本机每次约 30ms），光采样就 2.5 秒。
 CAP_KEYS=""; CAP_MIN=""
 sample_caps() {
-  CAP_KEYS=""; CAP_MIN=""; _cm_n=0
-  local p k v hw
+  CAP_KEYS=""; CAP_MIN=""
+  local p k v hw cur keys="" i=0
   # 先记录硬件上限与 keys
   for p in ${CPU_ROOT}/cpufreq/policy*; do
     [ -d "$p" ] || continue
     hw=""; read -r hw 2>/dev/null <"$p/cpuinfo_max_freq"
     case "$hw" in ''|*[!0-9]*) continue ;; esac
     [ "$hw" -gt 0 ] || continue
-    CAP_KEYS="$CAP_KEYS ${p##*/policy}:$hw"
+    k=${p##*/policy}
+    case "$k" in ''|*[!0-9]*) continue ;; esac
+    CAP_KEYS="$CAP_KEYS $k:$hw"; keys="$keys${keys:+ }$k"
+    eval "_CAPMIN_$k="
   done
   [ -n "$CAP_KEYS" ] || return
   # 采 10 次，每次记录各 policy 的 min。
   # 采样密度不够会漏掉低频被压的簇（实测 policy7 在 5 次里可能一直没被压到，
   # 而下一次采样就抓到了 57%），所以宁可多采几次。
-  local i=0
   while [ $i -lt 10 ]; do
-    for p in ${CPU_ROOT}/cpufreq/policy*; do
-      [ -d "$p" ] || continue
-      k=${p##*/policy}
-      case " $CAP_KEYS " in *" $k:"*) ;; *) continue ;; esac
-      v=""; read -r v 2>/dev/null <"$p/scaling_max_freq"
+    for k in $keys; do
+      v=""; read -r v 2>/dev/null <"${CPU_ROOT}/cpufreq/policy$k/scaling_max_freq"
       case "$v" in ''|*[!0-9]*) continue ;; esac
-      cur=$(printf '%s\n' "$CAP_MIN" | sed -n "s/^$k //p")
+      eval "cur=\${_CAPMIN_$k-}"
       if [ -z "$cur" ] || [ "$v" -lt "$cur" ]; then
-        CAP_MIN=$(printf '%s\n' "$CAP_MIN" | grep -v "^$k " ; echo "$k $v")
+        eval "_CAPMIN_$k=\$v"
       fi
     done
     i=$((i+1)); [ $i -lt 10 ] && sleep 0.15
+  done
+  for k in $keys; do
+    eval "v=\${_CAPMIN_$k-}"
+    [ -n "$v" ] && CAP_MIN="${CAP_MIN:+$CAP_MIN
+}$k $v"
   done
 }
 
@@ -880,10 +887,11 @@ sample_caps() {
 # CAP_FREQ 仍保留全部簇供诊断；只有多簇且最低频簇明确更小时才忽略它。
 compute_capped() {
   CAPPED=0; CAP_INFO=""; CAP_FREQ=""
-  local k hw v pct little little_hw max_hw count
+  local e k hw v pct little little_hw max_hw count
+  local order="" sk x new placed
   little=""; little_hw=""; max_hw=0; count=0
-  for k in $CAP_KEYS; do
-    hw=${k#*:}; k=${k%%:*}
+  for e in $CAP_KEYS; do
+    k=${e%%:*}; hw=${e#*:}
     case "$hw" in ''|*[!0-9]*) continue ;; esac
     [ "$hw" -gt 0 ] || continue
     count=$((count + 1))
@@ -891,17 +899,37 @@ compute_capped() {
     [ "$hw" -le "$max_hw" ] || max_hw=$hw
   done
   if [ "$count" -le 1 ] || [ "$little_hw" -ge "$max_hw" ]; then little=""; fi
-  for k in $(printf '%s\n' "$CAP_MIN" | awk '{print $1}' | sort -n); do
-    hw=$(printf '%s\n' "$CAP_KEYS" | tr ' ' '\n' | sed -n "s/^$k://p")
-    v=$(printf '%s\n' "$CAP_MIN" | sed -n "s/^$k //p")
+  # CAP_MIN 每行「policy 最小上限」。按 policy 编号升序输出（原来是 sort -n，这里插入排序）。
+  set -- $CAP_MIN
+  while [ "$#" -ge 2 ]; do
+    sk=$1
+    new=""; placed=0
+    for x in $order; do
+      if [ "$placed" = 0 ] && [ "$sk" -lt "$x" ] 2>/dev/null; then new="$new${new:+ }$sk"; placed=1; fi
+      new="$new${new:+ }$x"
+    done
+    [ "$placed" = 1 ] || new="$new${new:+ }$sk"
+    order=$new
+    shift 2
+  done
+  for k in $order; do
+    hw=""; v=""
+    for e in $CAP_KEYS; do
+      [ "${e%%:*}" = "$k" ] && { hw=${e#*:}; break; }
+    done
+    set -- $CAP_MIN
+    while [ "$#" -ge 2 ]; do
+      [ "$1" = "$k" ] && { v=$2; break; }
+      shift 2
+    done
     case "$hw$v" in ''|*[!0-9]*) continue ;; esac
     [ "$hw" -gt 0 ] || continue
-    pct=$(awk -v a="$v" -v b="$hw" 'BEGIN{printf "%d%%", a*100/b}')
-    CAP_FREQ="$CAP_FREQ $k:$v/$hw($pct)"
+    pct=$((v * 100 / hw))
+    CAP_FREQ="$CAP_FREQ $k:$v/$hw($pct%)"
     [ "$v" -lt "$hw" ] || continue
     [ -n "$little" ] && [ "$k" = "$little" ] && continue
     CAPPED=1
-    CAP_INFO="$CAP_INFO $k:$pct"
+    CAP_INFO="$CAP_INFO $k:$pct%"
   done
   CAP_INFO=${CAP_INFO# }
   CAP_FREQ=${CAP_FREQ# }
@@ -1349,6 +1377,8 @@ mC() { awk -v v="$1" 'BEGIN{ if(v==""){print "?"; exit} printf "%.1f°C", v/1000
 
 # 说明"当前为何是/不是满频"，供 WebUI 显示（一行中文）
 # 只读：不改过热标记（标记归守护管），否则 WebUI 刷新会和守护抢状态。
+# $1（可选）= 调用方已经算好的 layer_on 结果（0/1）。传了就不再算：一次约 0.2 秒，
+# status 自己已经算过一遍。
 why_state() {
   read_temp
   local t=$T_NOW
@@ -1360,7 +1390,12 @@ why_state() {
   # 本模块这层是否在位（节点=解锁值），以及中核/大核是否顶到硬件上限。
   # 两者要分开说：节点在位 ≠ 中大核满频；小核限制不再触发额外警告。
   # 天玑没有集中节点，layer_on 会逐 policy 判断；高通仍看节点+只读锁。
-  local unl="否"; layer_on && unl="是"
+  local unl="否"
+  case "${1:-}" in
+    1) unl="是" ;;
+    0) unl="否" ;;
+    *) layer_on && unl="是" ;;
+  esac
   # 天玑特有的第三种情况：本模块写过（有 mtk.on 标记），但厂商服务又把上限改回去了。
   # 这时既不是"未解开"也不是"被别的链路压"，要单独说，否则用户以为模块没生效。
   local mtk_lost=0
@@ -2363,9 +2398,10 @@ tick() {
 # /proc/PID/stat 的 comm 可能含空格和括号，先去掉到最后一个 ") " 的前缀；
 # 余下字段第 20 项就是原始第 22 项 starttime。只在管理命令中调用，不进每拍循环。
 proc_stat_starttime() {
-  local rest
-  rest=$(sed 's/^.*) //' "$1" 2>/dev/null)
+  local rest=""
+  IFS= read -r rest 2>/dev/null <"$1"
   [ -n "$rest" ] || return 1
+  rest=${rest##*) }
   set -- $rest
   [ "$#" -ge 20 ] || return 1
   printf '%s' "${20}"
@@ -2402,17 +2438,20 @@ stop_daemon() {
 # 可能已被别的进程复用，只看 kill -0 会误判"在跑"，开机 ensure 就不拉起了。
 is_alive() {
   [ -f "$PIDFILE" ] || return 1
-  p=$(cat "$PIDFILE" 2>/dev/null)
+  p=""; read -r p 2>/dev/null <"$PIDFILE"
   case "$p" in ''|*[!0-9]*) return 1 ;; esac
   kill -0 "$p" 2>/dev/null || return 1
-  case "$(tr '\0' ' ' 2>/dev/null <"${PROC_ROOT}/$p/cmdline")" in
+  # 全部内建 read，不 fork cat/tr/sed：WebUI 一次 status 要调用本函数 3 次，
+  # 原来每次约 145ms。cmdline 以 NUL 分隔，逐段读出来拼成一行再匹配。
+  local cl="" arg="" want="" now=""
+  while IFS= read -r -d '' arg 2>/dev/null; do cl="$cl$arg "; done 2>/dev/null <"${PROC_ROOT}/$p/cmdline"
+  case "$cl" in
     *cpulimit.sh*daemon*) ;;
     *) return 1 ;;
   esac
   # 旧版本没有 sidecar 时保留兼容；新实例必须同时匹配 starttime。
   if [ -f "$PIDSTART" ]; then
-    local want now
-    want=$(cat "$PIDSTART" 2>/dev/null)
+    read -r want 2>/dev/null <"$PIDSTART"
     now=$(proc_starttime "$p")
     [ -n "$want" ] && [ "$want" = "$now" ] || return 1
   fi
@@ -2459,6 +2498,10 @@ daemon() {
   script_sig "$SELF" >"$SCRIPTSIG" 2>/dev/null
   echo -1000 >"${PROC_ROOT}/$MY/oom_score_adj" 2>/dev/null
   trap 'daemon_cleanup; exit 0' TERM INT HUP
+  # apply 写完配置会发 URG 把下面 5 秒的等待提前打断（WebUI 保存后不必等下一拍）。
+  # 用 URG 不用 USR1：没设这个 trap 的旧守护收到 USR1 会被打死，URG 默认被忽略。
+  WAKE=0
+  trap 'WAKE=1' URG
   SMART_STATE=NEUTRAL; SMART_REASON=starting
   GAME_PROBE_PREV=""
   DAILY_SINCE=""; HOT_CLEAR_N=0; SENSOR_CLEAR_N=0
@@ -2491,15 +2534,27 @@ daemon() {
       log "配置已更新：TEMP=$TEMP ZONE=$ZONE MODE=$MODE SMART=$SMART_ENABLE"
     fi
     tick
-    sleep 5
+    # 等 5 秒。放后台再 wait，是为了让 URG 能打断它（前台 sleep 要等它自己结束）。
+    # tick 期间就已经收到唤醒的，不再等，直接进下一拍重读配置。
+    if [ "$WAKE" != 1 ]; then
+      sleep 5 &
+      wait $! 2>/dev/null
+    fi
+    WAKE=0
   done
 }
 
 # ---- 命令 ----
+# $1 = quick：给 WebUI 用的精简版，只省掉 ZONE_PICK（要把全部温区读一遍，约 0.5 秒，
+# 只有诊断报告用得上）。其余输出与完整版一致。
+# 本函数里的节点一律用内建 read：WebUI 每次刷新都会跑它，原来十几个 $(cat) 每个
+# 要 exec 一次（本机约 30ms）。
 cmd_status() {
+  local v1="" v2="" v3=""
   echo "=== CPU 上限解除 ==="
   if is_alive; then
-    echo "状态：运行中（pid $(cat "$PIDFILE")）"
+    v1=""; read -r v1 2>/dev/null <"$PIDFILE"
+    echo "状态：运行中（pid $v1）"
   else
     [ -f "$PIDFILE" ] && echo "状态：异常（残留 pidfile，守护已死）" || echo "状态：未运行"
   fi
@@ -2531,12 +2586,18 @@ cmd_status() {
   case "$PLATFORM" in
     mtk) echo "本层状态：$([ -f "$MTK_ON" ] && echo 已解开 || echo 未解开)（天玑：放开各 policy 的 min/max 与 governor）"
          echo "原厂备份：$([ -s "$MTK_BAK" ] && echo "有（$MTK_BAK）" || echo 无)" ;;
-    *)   echo "当前上限：$(cat "$FREQ" 2>/dev/null)"
+    *)   v1=""; read -r v1 2>/dev/null <"$FREQ"
+         echo "当前上限：$v1"
          echo "出厂备份：$(orig_value)" ;;
   esac
-  echo "游戏上限：$(cat ${GAME_OPT}/cpu_max_freq 2>/dev/null || echo '—')  [disable_cpufreq_limit=$(cat "$GAMEDIS" 2>/dev/null)]"
+  v1=""; read -r v1 2>/dev/null <"${GAME_OPT}/cpu_max_freq"; [ -n "$v1" ] || v1="—"
+  v2=""; read -r v2 2>/dev/null <"$GAMEDIS"
+  echo "游戏上限：$v1  [disable_cpufreq_limit=$v2]"
   if [ -r "$GPU_TEMPF" ]; then
-    echo "GPU：温度 $(cat "$GPU_TEMPF" 2>/dev/null) 上限 $(cat "$GPU_MAXF" 2>/dev/null) 热档 $(cat "$GPU_PWL" 2>/dev/null)$( [ -f "$GPU_ON" ] && echo ' 实验上限=持有中')"
+    v1=""; read -r v1 2>/dev/null <"$GPU_TEMPF"
+    v2=""; read -r v2 2>/dev/null <"$GPU_MAXF"
+    v3=""; read -r v3 2>/dev/null <"$GPU_PWL"
+    echo "GPU：温度 $v1 上限 $v2 热档 $v3$( [ -f "$GPU_ON" ] && echo ' 实验上限=持有中')"
   fi
   echo
   echo "当前频率（上限 / 实际 / 硬件上限）："
@@ -2547,10 +2608,10 @@ cmd_status() {
     c=""; read -r c 2>/dev/null <"$p/related_cpus"
     c=${c%% *}
     [ -n "$c" ] || c=${p##*/policy}
-    printf '  cpu%-2s %8s / %8s / %8s\n' "$c" \
-      "$(cat "$p/scaling_max_freq" 2>/dev/null)" \
-      "$(cat "$p/scaling_cur_freq" 2>/dev/null)" \
-      "$(cat "$p/cpuinfo_max_freq" 2>/dev/null)"
+    v1=""; read -r v1 2>/dev/null <"$p/scaling_max_freq"
+    v2=""; read -r v2 2>/dev/null <"$p/scaling_cur_freq"
+    v3=""; read -r v3 2>/dev/null <"$p/cpuinfo_max_freq"
+    printf '  cpu%-2s %8s / %8s / %8s\n' "$c" "$v1" "$v2" "$v3"
   done
   echo
   # ★ 实际有没有被压（本函数开头已 sample_caps + compute_capped）：
@@ -2569,11 +2630,31 @@ cmd_status() {
   echo "ZONE_T=${ZONE_T:-none}"
   # 候选温区现场：替补是"取读数最高"选出来的，把全部候选列出来便于核对选得对不对
   # （天玑上 cpu 族有 13 个 34000 死值，只看 ZONE_USED 看不出为什么选了这个）
-  echo "ZONE_PICK=$(zone_pick_note)"
+  [ "${1:-}" = quick ] || echo "ZONE_PICK=$(zone_pick_note)"
   eff_base; echo "EFF_TEMP=$EFF_BASE"
   echo "SKIN_TEMP=$T_NOW"
   echo "SHELL_TEMP=$(zone_temp shell_front)"
-  echo "STATE_HINT=$(why_state)"
+  echo "STATE_HINT=$(why_state "$lo")"
+}
+
+# 给 WebUI 保存后轮询用：只回答「守护是否已应用当前配置」。
+# 完整 status 要采样 10 次（约 2 秒），不能拿它轮询；本命令只有一次 cksum。
+cmd_applied() {
+  local running=0 line sig asig="" err=""
+  is_alive && running=1
+  sig=$(conf_sig)
+  if [ -f "$SMART_STATE_FILE" ]; then
+    while IFS= read -r line; do
+      case "$line" in
+        APPLIED_CONF_SIG=*) asig=${line#APPLIED_CONF_SIG=} ;;
+        LAST_ERROR=*) err=${line#LAST_ERROR=} ;;
+      esac
+    done 2>/dev/null <"$SMART_STATE_FILE"
+  fi
+  echo "RUNNING=$running"
+  echo "CONF_SIG=$sig"
+  echo "APPLIED_CONF_SIG=$asig"
+  echo "LAST_ERROR=$err"
 }
 
 # start = 用户主动开启：写 ENABLE=1 持久化，再（重新）拉起守护。
@@ -2629,6 +2710,7 @@ cmd_recover() {
 
 cmd_apply() {
   load_conf
+  local dp=""
   # 配置是关闭状态时交给 stop 走完整还原。
   if [ "$ENABLE" != "1" ]; then cmd_stop; return; fi
   if ! is_alive; then
@@ -2643,8 +2725,11 @@ cmd_apply() {
     nohup sh "$0" daemon >/dev/null 2>&1 &
     echo "脚本已更新，已重启守护（TEMP=$TEMP MODE=$MODE SMART=$SMART_ENABLE）"
   else
-    # 不在 WebUI 进程里直接 tick，避免与守护同时写同一批节点；mtime 会让守护下一拍重载。
-    echo "配置已提交，守护将在下一拍应用（TEMP=$TEMP MODE=$MODE SMART=$SMART_ENABLE）"
+    # 不在 WebUI 进程里直接 tick，避免与守护同时写同一批节点；配置变化由守护下一拍重载。
+    # 先唤醒守护：把「下一拍」从最多 5 秒缩到立即（上面已确认守护不是旧脚本）。
+    read -r dp 2>/dev/null <"$PIDFILE"
+    case "$dp" in ''|*[!0-9]*) ;; *) kill -URG "$dp" 2>/dev/null ;; esac
+    echo "配置已提交，守护将立即应用（TEMP=$TEMP MODE=$MODE SMART=$SMART_ENABLE）"
   fi
 }
 
@@ -2751,7 +2836,8 @@ case "$1" in
   start|"") cmd_start ;;
   stop)  cmd_stop ;;
   recover) cmd_recover ;;
-  status) load_conf; cmd_status ;;
+  status) load_conf; cmd_status "${2:-}" ;;
+  applied) cmd_applied ;;
   apply) cmd_apply ;;
   tick)  load_conf; tick
          # 天玑没有 msm_performance 节点，回读那个路径会报错，按平台给不同的确认信息
@@ -2762,5 +2848,5 @@ case "$1" in
   buildgames) build_game_list; echo "游戏名单 $(grep -c '' "$GAME_LIST_CACHE" 2>/dev/null) 个" ;;
   why)   load_conf; why_state ;;
   observe) load_conf; cmd_observe "${2:-}" "${3:-1}" ;;
-  *) echo "用法：cpulimit.sh {start|stop|status|apply|tick|recover|observe [包名]}"; exit 1 ;;
+  *) echo "用法：cpulimit.sh {start|stop|status [quick]|apply|tick|recover|observe [包名]}"; exit 1 ;;
 esac

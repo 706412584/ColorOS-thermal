@@ -1,58 +1,20 @@
 #!/system/bin/sh
-# oplus-cloud-block - 手动执行（root 管理器的「运行/操作」按钮）。
-# 显示当前状态，并补上仍未禁用的项。
+# oplus-cloud-block - 手动执行（root 管理器的「运行/操作」按钮，或终端里 su 执行）。
+# 显示当前状态和终端数字菜单，并补上仍未禁用的项。
+#
+# 不检测管理器有没有 WebUI，也不替用户拉起管理器：按钮本来就在管理器里，拉起首页
+# 看不到任何变化，提示却像「WebUI 已打开」；按包名猜测一旦猜错，没有 WebUI 的用户
+# 反而进不了菜单。图形界面一律在管理器的本模块页面点「WebUI」。
 
 MODDIR=${0%/*}
 LIST="$MODDIR/packages.txt"
 CONF="$MODDIR/cpulimit.conf"
 CPU="$MODDIR/cpulimit.sh"
 
-# 黑名单模式：Magisk 进数字菜单；现代/未知管理器不再因白名单缺失被误判为无 WebUI。
-# KernelSU Next 的显式组件和 extras 来自其 Shortcut.kt；exported=false，失败时回退管理器首页。
-if [ "${1:-}" != "--menu" ]; then
-  if pm path com.rifsxd.ksunext </dev/null >/dev/null 2>&1; then
-    if am start -a android.intent.action.VIEW -d "kernelsu://webui/oplus-cloud-block" \
-      -n "com.rifsxd.ksunext/com.rifsxd.ksunext.ui.webui.WebUIActivity" \
-      --es id oplus-cloud-block --es name "ColorOS 温控与云控" --ez from_webui_shortcut true >/dev/null 2>&1; then
-      echo "已请求 KernelSU Next 打开本模块 WebUI。"
-      exit 0
-    fi
-  fi
-
-  # 已核实带 WebUI 的管理器：官方 KSU、KSU Next、SukiSU Nova/旧 Ultra、FinaSU、
-  # BakaSU/ReSukiSU、APatch、MMRL。只拉起首页，不盲试带 token 的内部 URI。
-  webui_manager=""
-  for pkg in com.rifsxd.ksunext me.weishu.kernelsu com.sukisu.nova com.sukisu.ultra \
-    me.yuki.fina com.resukisu.resukisu me.bmax.apatch com.dergoogler.mmrl; do
-    if pm path "$pkg" </dev/null >/dev/null 2>&1; then
-      if monkey -p "$pkg" -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1; then
-        webui_manager=$pkg
-        break
-      fi
-    fi
-  done
-  if [ -n "$webui_manager" ]; then
-    echo "已拉起支持 WebUI 的管理器：$webui_manager"
-    echo "请进入本模块页面，点击 WebUI 调整温控性能。"
-    exit 0
-  fi
-
-  # 新 fork 未列出包名时，按现代 WebUI 环境处理；保留强制终端菜单作为逃生口。
-  if command -v ksud >/dev/null 2>&1 || command -v apd >/dev/null 2>&1 || [ -x /data/adb/apd ]; then
-    echo "检测到 KernelSU/APatch 环境，请在本模块页面打开 WebUI。"
-    echo "若当前管理器没有 WebUI，请执行：sh $MODDIR/action.sh --menu"
-    exit 0
-  fi
-  if [ ! -d /data/adb/magisk ] && { ! command -v magisk >/dev/null 2>&1 || ! magisk --version >/dev/null 2>&1; }; then
-    echo "未识别为 Magisk，按 WebUI 管理器处理。请在本模块页面打开 WebUI。"
-    echo "若当前管理器没有 WebUI，请执行：sh $MODDIR/action.sh --menu"
-    exit 0
-  fi
-fi
-
-echo "=== ColorOS 温控与云控 · 终端数字菜单 ==="
-echo "当前为 Magisk/终端环境，或通过 --menu 强制进入。"
+echo "=== ColorOS 温控与云控 ==="
+echo "图形界面：在管理器的本模块页面点「WebUI」。"
 echo
+echo "--- 终端数字菜单 ---"
 if [ -f "$CONF" ]; then
   cur_enable=$(sed -n 's/^ENABLE=//p' "$CONF" | tail -n 1)
   cur_mode=$(sed -n 's/^MODE=//p' "$CONF" | tail -n 1)
@@ -66,6 +28,15 @@ cat <<'MENU'
   5  应用云控拦截清单
   0  退出（不做修改）
 MENU
+# 管理器的「运行」窗口不能输入：stdin 不是终端，甚至可能是管理器自己的命令管道，
+# 读它会卡住或吃掉下一条命令。所以只在 stdin 是终端时才读输入；
+# 用管道喂入（脚本/自动化）要显式加 --menu。
+if [ "${1:-}" != "--menu" ] && [ ! -t 0 ]; then
+  echo
+  echo "当前窗口不能输入，未做修改。要在终端里执行菜单："
+  echo "  su -c 'sh $MODDIR/action.sh'"
+  exit 0
+fi
 printf '请输入数字：'
 if ! read -r choice; then
   echo
