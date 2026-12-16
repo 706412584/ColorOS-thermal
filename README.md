@@ -1,3 +1,7 @@
+<p align="center">
+  <a href="README.md"><strong>中文</strong></a> &nbsp;|&nbsp; <a href="README.en.md">English</a> &nbsp;|&nbsp; <a href="README.ru.md">Русский</a>
+</p>
+
 # ColorOS 温控与云控
 
 ColorOS / 一加系列通用工具（KernelSU 模块）。

@@ -1,3 +1,10 @@
+<p align="center">
+  <strong>🌍 Language / Язык / 语言:</strong>
+  <a href="CHANGELOG.en.md">English</a> &nbsp;|&nbsp;
+  <a href="CHANGELOG.ru.md">Русский</a> &nbsp;|&nbsp;
+  <a href="CHANGELOG.md"><strong>中文</strong></a>
+</p>
+
 # 更新日志
 
 ## v01.7.77（2026-12-02）
